@@ -2,7 +2,9 @@ package platform
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -18,6 +20,9 @@ func TestCompleteReleasesGPUAndSchedulesWaitingTask(t *testing.T) {
 	if c.Status != StatusQueued || c.NodeID != "" || !c.StartedAt.IsZero() {
 		t.Fatalf("task should wait without a node or start time: %+v", c)
 	}
+	t.Logf("提交 %d 卡 → %s（%s），%d 卡 → %s（%s），%d 卡 → %s",
+		a.GPUCount, a.NodeID, a.Status, b.GPUCount, b.NodeID, b.Status, c.GPUCount, c.Status)
+	logNodeUsage(t, "三次提交后的节点用量", s.Snapshot().Nodes)
 
 	completed, err := s.Complete(a.ID)
 	if err != nil || completed.Status != StatusCompleted || completed.NodeID != a.NodeID || completed.FinishedAt.IsZero() {
@@ -31,6 +36,9 @@ func TestCompleteReleasesGPUAndSchedulesWaitingTask(t *testing.T) {
 	if snapshot.Nodes[0].UsedGPU != 1 || snapshot.Nodes[1].UsedGPU != 2 {
 		t.Fatalf("unexpected usage after completion: %+v", snapshot.Nodes)
 	}
+	t.Logf("原 %d 卡任务 → %s，等待中的 %d 卡任务 %s → %s（%s）",
+		completed.GPUCount, completed.Status, started.GPUCount, c.Status, started.Status, started.NodeID)
+	logNodeUsage(t, "释放资源并补位后", snapshot.Nodes)
 
 	replayed, err := s.Complete(a.ID)
 	if err != nil || replayed != completed {
@@ -42,6 +50,7 @@ func TestCompleteReleasesGPUAndSchedulesWaitingTask(t *testing.T) {
 	if after := s.Snapshot(); !reflect.DeepEqual(after, snapshot) {
 		t.Fatalf("replay or conflict changed the snapshot: %+v", after)
 	}
+	t.Logf("重复完成 → %s，尝试取消已完成任务 → 状态冲突，节点用量不变", replayed.Status)
 
 	snapshot.Tasks[2].Status = StatusCanceled
 	snapshot.Nodes[0].UsedGPU = 0
@@ -64,9 +73,12 @@ func TestCancelQueuedAndRunningTasks(t *testing.T) {
 	if err != nil || canceledQueued.Status != StatusCanceled || canceledQueued.NodeID != "" || !canceledQueued.StartedAt.IsZero() || canceledQueued.FinishedAt.IsZero() {
 		t.Fatalf("cancel queued task = %+v, %v", canceledQueued, err)
 	}
-	if current := s.Snapshot(); current.Nodes[0].UsedGPU != 4 || current.Nodes[1].UsedGPU != 2 || current.Tasks[3].Status != StatusQueued {
+	current := s.Snapshot()
+	if current.Nodes[0].UsedGPU != 4 || current.Nodes[1].UsedGPU != 2 || current.Tasks[3].Status != StatusQueued {
 		t.Fatalf("canceling a waiting task changed GPU usage or started another task: %+v", current)
 	}
+	t.Logf("排队任务 %s → %s，其余等待任务仍为 %s", queued.Status, canceledQueued.Status, current.Tasks[3].Status)
+	logNodeUsage(t, "取消排队任务后", current.Nodes)
 	canceledRunning, err := s.Cancel(running.ID)
 	if err != nil || canceledRunning.Status != StatusCanceled || canceledRunning.NodeID != running.NodeID || canceledRunning.FinishedAt.IsZero() {
 		t.Fatalf("cancel running task = %+v, %v", canceledRunning, err)
@@ -87,6 +99,9 @@ func TestCancelQueuedAndRunningTasks(t *testing.T) {
 	if after := s.Snapshot(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("replay or conflict changed the snapshot: %+v", after)
 	}
+	t.Logf("运行任务 %s → %s，剩余等待任务 → %s（%s），重复取消后快照一致",
+		running.Status, canceledRunning.Status, before.Tasks[3].Status, before.Tasks[3].NodeID)
+	logNodeUsage(t, "取消运行任务并补位后", before.Nodes)
 }
 
 func TestRejectsInvalidSubmissionsAndUnknownTasks(t *testing.T) {
@@ -102,20 +117,26 @@ func TestRejectsInvalidSubmissionsAndUnknownTasks(t *testing.T) {
 		{"negative GPU count", -1, ErrInvalidGPUCount},
 		{"larger than any node", 5, ErrInvalidGPUCount},
 	} {
-		if _, err := s.Submit(test.name, test.gpus); !errors.Is(err, test.want) {
+		_, err := s.Submit(test.name, test.gpus)
+		if !errors.Is(err, test.want) {
 			t.Errorf("Submit(%q, %d) = %v, want %v", test.name, test.gpus, err, test.want)
 		}
+		t.Logf("提交名称 %q、GPU %d → %v", test.name, test.gpus, err)
 	}
 	for _, action := range []struct {
 		name string
 		run  func(string) (Task, error)
 	}{{"complete", s.Complete}, {"cancel", s.Cancel}} {
-		if _, err := action.run(" \t"); !errors.Is(err, ErrInvalidTaskID) {
+		_, err := action.run(" \t")
+		if !errors.Is(err, ErrInvalidTaskID) {
 			t.Errorf("%s blank ID = %v, want ErrInvalidTaskID", action.name, err)
 		}
-		if _, err := action.run("missing-task"); !errors.Is(err, ErrTaskNotFound) {
+		t.Logf("%s 空 ID → %v", action.name, err)
+		_, err = action.run("missing-task")
+		if !errors.Is(err, ErrTaskNotFound) {
 			t.Errorf("%s unknown task = %v, want ErrTaskNotFound", action.name, err)
 		}
+		t.Logf("%s 未知任务 → %v", action.name, err)
 	}
 	if after := s.Snapshot(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("rejected requests changed the snapshot: %+v", after)
@@ -153,6 +174,9 @@ func TestConcurrentSubmissionsAndTerminalOperations(t *testing.T) {
 			t.Fatalf("task submitted after capacity was exhausted should wait: %+v", task)
 		}
 	}
+	t.Logf("并发提交 %d 个单卡任务，%d 个运行，%d 个排队",
+		len(before.Tasks), before.Nodes[0].UsedGPU+before.Nodes[1].UsedGPU, len(before.Tasks[6:]))
+	logNodeUsage(t, "并发提交后的节点用量", before.Nodes)
 
 	id := before.Tasks[0].ID
 	finish := make(chan struct{})
@@ -175,6 +199,19 @@ func TestConcurrentSubmissionsAndTerminalOperations(t *testing.T) {
 	if final.Tasks[6].Status != StatusRunning || final.Tasks[6].NodeID != before.Tasks[0].NodeID || final.Tasks[7].Status != StatusQueued {
 		t.Fatalf("exactly the oldest waiting task should take the single released GPU: %+v", final)
 	}
+	t.Logf("并发完成与取消只有一次生效，原任务 → %s，队首 → %s（%s），下一项仍为 %s",
+		final.Tasks[0].Status, final.Tasks[6].Status, final.Tasks[6].NodeID, final.Tasks[7].Status)
+	logNodeUsage(t, "并发终止并补位后", final.Nodes)
+}
+
+func logNodeUsage(t *testing.T, step string, nodes []Node) {
+	t.Helper()
+	var output strings.Builder
+	output.WriteString(step)
+	for _, node := range nodes {
+		fmt.Fprintf(&output, "\n  %s  已分配 %d/%d · 剩余 %d", node.ID, node.UsedGPU, node.TotalGPU, node.FreeGPU)
+	}
+	t.Log(output.String())
 }
 
 func submitTask(t *testing.T, service *Service, name string, gpuCount int) Task {

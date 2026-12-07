@@ -14,6 +14,27 @@ go run .
 
 打开 [GPU 任务管理平台](http://127.0.0.1:8080/)。如果默认端口被占用，可执行 `go run . -addr 127.0.0.1:8081`，然后访问 [备用端口](http://127.0.0.1:8081/)。
 
+### 初始化 MySQL
+
+安装 Docker 和 Docker Compose 后，在仓库根目录创建本地配置并首次启动 MySQL 8.4。
+
+```sh
+cp .env.example .env
+docker compose up -d --wait mysql
+docker compose ps mysql
+```
+
+MySQL 监听 `127.0.0.1:3306`，数据库和应用用户名均为 `mini_ai_platform`，连接密码为 `.env` 中的 `MYSQL_PASSWORD`。当前 Go 服务使用内存，MySQL 是多副本存储改造的初始化环境。
+
+空数据卷首次启动时，[初始化 SQL](db/init.sql) 创建任务表和调度锁表，并插入 `id = 1` 的集群锁记录。任务表用 `queue_seq` 记录入队顺序，任务 ID 保持唯一。可输入应用用户的密码检查初始化结果。
+
+```sh
+docker compose exec mysql mysql --user=mini_ai_platform --password \
+  --database=mini_ai_platform --execute='SHOW TABLES; SELECT id FROM scheduler_lock;'
+```
+
+`mysql-data` 命名卷保存数据库文件。执行 `docker compose down` 停止服务后，使用 `docker compose up -d --wait mysql` 启动时会继续使用原数据卷。
+
 ## 架构与技术选型
 
 单个 Go 进程通过标准库 `net/http` 提供页面和 API，并使用 `embed` 打包 HTML、CSS 和 JavaScript。页面通过概览接口读取同一时点的任务和节点用量。

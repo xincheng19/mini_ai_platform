@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU 任务管理平台 · Mini AI Platform</title>
+  <link rel="stylesheet" href="/web/styles.css">
+  <script src="/web/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        Mini AI Platform
+      </a>
+      <span class="environment"><span aria-hidden="true"></span>模拟集群</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="page-heading">
+      <h1>GPU 任务管理平台</h1>
+      <div class="refresh-controls">
+        <span id="auto-refresh-status" aria-live="polite">每 5 秒自动刷新概况</span>
+        <button id="refresh" class="button secondary" type="button">刷新</button>
+      </div>
+    </div>
+
+    <p id="feedback" class="feedback" role="status" hidden></p>
+
+    <div class="overview-grid">
+      <section class="panel" aria-labelledby="nodes-title">
+        <div class="section-heading">
+          <h2 id="nodes-title">GPU 节点状态</h2>
+        </div>
+        <div id="nodes" class="nodes">
+          <p class="placeholder">正在读取节点…</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="submit-title">
+        <div class="section-heading">
+          <h2 id="submit-title">提交任务</h2>
+        </div>
+        <form id="submit-task">
+          <div class="field">
+            <label for="task-name">任务名称</label>
+            <input id="task-name" name="name" type="text" placeholder="例如 train-a" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="gpu-count">申请 GPU 数量</label>
+            <select id="gpu-count" name="gpuCount">
+              <option value="1">1 张</option>
+              <option value="2">2 张</option>
+              <option value="3">3 张</option>
+              <option value="4">4 张</option>
+            </select>
+          </div>
+          <button id="submit-button" class="button primary" type="submit">提交任务</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="panel task-panel" aria-labelledby="tasks-title">
+      <div class="section-heading">
+        <h2 id="tasks-title">任务列表</h2>
+        <span id="task-count" class="task-count" hidden></span>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="任务列表">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">任务名称</th>
+              <th scope="col">状态</th>
+              <th scope="col">GPU</th>
+              <th scope="col">节点</th>
+              <th scope="col">提交时间</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="tasks"></tbody>
+        </table>
+      </div>
+      <p id="task-placeholder" class="placeholder task-placeholder">正在读取任务列表…</p>
+    </section>
+  </main>
+
+  <template id="node-template">
+    <article class="node">
+      <div class="node-heading">
+        <h3 class="node-id"></h3>
+        <span class="node-total"></span>
+      </div>
+      <div class="gpu-slots" aria-hidden="true"></div>
+      <div class="node-counts">
+        <span class="node-used"></span>
+        <span class="node-free"></span>
+      </div>
+      <div class="node-workloads">
+        <p class="node-tasks-empty">暂无运行中的任务</p>
+        <ul class="node-tasks" aria-label="运行中的任务"></ul>
+      </div>
+    </article>
+  </template>
+
+  <template id="node-task-template">
+    <li class="node-task">
+      <div class="node-task-heading">
+        <strong class="node-task-name"></strong>
+        <span class="task-status running">RUNNING</span>
+      </div>
+      <div class="node-task-metadata">
+        <span>ID <code class="node-task-id"></code></span>
+        <span class="node-task-gpu"></span>
+      </div>
+    </li>
+  </template>
+
+  <template id="task-template">
+    <tr>
+      <th class="task-name" scope="row"></th>
+      <td class="task-state"><span class="task-status"></span></td>
+      <td class="task-gpu"></td>
+      <td class="task-node"></td>
+      <td class="task-time"><time></time></td>
+      <td class="task-actions"></td>
+    </tr>
+  </template>
+</body>
+</html>

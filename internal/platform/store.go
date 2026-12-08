@@ -6,12 +6,13 @@ import (
 	"sync"
 )
 
-// A mutation works on tasks in submission order and may append a new task.
+// A mutation receives active tasks in submission order and its target, including a terminal target.
+// It may append a new task.
 type taskChange func([]Task) ([]Task, Task, error)
 
 type taskStore interface {
 	read(context.Context) ([]Task, error)
-	mutate(context.Context, taskChange) (Task, error)
+	mutate(context.Context, string, taskChange) (Task, error)
 }
 
 type memoryTaskStore struct {
@@ -25,7 +26,7 @@ func (s *memoryTaskStore) read(context.Context) ([]Task, error) {
 	return slices.Clone(s.tasks), nil
 }
 
-func (s *memoryTaskStore) mutate(_ context.Context, change taskChange) (Task, error) {
+func (s *memoryTaskStore) mutate(_ context.Context, _ string, change taskChange) (Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

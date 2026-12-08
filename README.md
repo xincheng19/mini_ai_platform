@@ -33,11 +33,11 @@ Mini AI Computing Platform 是一个简化的 GPU 任务管理平台。
 | [`internal/httpapi/`](internal/httpapi) | 定义 JSON 接口，解析输入并把业务错误映射为 HTTP 响应。 |
 | [`model.go`](internal/platform/model.go) | 定义任务状态、节点容量、资源快照和业务错误。 |
 | [`service.go`](internal/platform/service.go) | 校验任务输入并处理 `QUEUED`、`RUNNING`、`COMPLETED` 和 `CANCELED` 之间的状态转换。 |
-| [`mysql.go`](internal/platform/mysql.go) | 按入队序号读取任务，在一次事务中提交任务变更和补位结果。 |
+| [`mysql.go`](internal/platform/mysql.go) | 按入队序号读取活跃任务，在一次事务中提交任务变更和补位结果。 |
 | [`scheduler.go`](internal/platform/scheduler.go) | 按提交顺序调度，为受阻的队首任务预留一个节点，并用 Best Fit 放置可运行任务。 |
 
 
-提交、完成和取消都在 MySQL 事务中先锁定 `scheduler_lock` 的集群记录，再读取任务、调度和保存变更。概览从一次任务查询汇总 `RUNNING` 任务的 GPU 用量。服务重启后继续使用已保存的任务状态和入队顺序。
+提交、完成和取消都在 MySQL 事务中先锁定 `scheduler_lock` 的集群记录，再按入队序号读取 `QUEUED` 和 `RUNNING` 任务，并保存调度结果。完成或取消的目标不在活跃任务中时，按任务 ID 补查目标记录。概览查询返回完整任务历史，并汇总 `RUNNING` 任务的 GPU 用量。服务重启后继续使用已保存的任务状态和入队顺序。
 
 ## HTTP API
 
@@ -100,13 +100,13 @@ go test -v -race ./...
 
 ### MySQL 集成测试
 
-设置 `MINI_AI_TEST_MYSQL_DSN` 启用数据库集成测试。以下两个测试命令使用 `.env.example` 的管理员密码和端口，修改了 `MYSQL_ROOT_PASSWORD` 或 `MYSQL_PORT` 时，需同步调整测试 DSN。测试使用独立的临时数据库，验证重连恢复、事务回滚和 50 个单卡任务并发提交。并发用例输出每次请求的返回顺序、数据库入队顺序、任务状态和事务耗时。事务耗时包含获取连接、等待行锁和提交，日志同时给出整批耗时、事务耗时中位数和 P95。预期 6 个运行、44 个排队。
+设置 `MINI_AI_TEST_MYSQL_DSN` 启用数据库集成测试。以下两个测试命令使用 `.env.example` 的管理员密码和端口，修改了 `MYSQL_ROOT_PASSWORD` 或 `MYSQL_PORT` 时，需同步调整测试 DSN。测试使用独立的临时数据库，验证重连恢复、事务回滚、活跃任务查询及终态重放，以及 50 个单卡任务并发提交。并发用例输出每次请求的返回顺序、数据库入队顺序、任务状态和事务耗时。事务耗时包含获取连接、等待行锁和提交，日志同时给出整批耗时、事务耗时中位数和 P95。预期 6 个运行、44 个排队。
 
 并发用例随后从当前运行的任务中随机选择一个并手动完成。测试逐次核对补位和 GPU 用量，记录完成位次和事务耗时，最终确认 50 个任务均为 `COMPLETED`，两个节点的 GPU 全部释放。
 
 ```sh
 MINI_AI_TEST_MYSQL_DSN='root:123456@tcp(127.0.0.1:3306)/' \
-  go test -v -race -count=1 -run '^TestMySQL(TransactionsAndRecovery|ConcurrentSubmissions)$' ./internal/platform
+  go test -v -race -count=1 -run '^TestMySQL(TransactionsAndRecovery|ConcurrentSubmissions|SchedulingReadsActiveTasks)$' ./internal/platform
 ```
 
 ### 多副本调度测试
@@ -142,7 +142,7 @@ MINI_AI_TEST_COMPOSE=1 go test -v -race -count=1 -run '^TestComposeReplicaRestar
 
 ### 2. 同一集群的调度写入串行
 
-提交、完成和取消共用一条数据库行锁。增加后端副本后，这些写操作仍需排队。当前事务持锁期间会读取全部任务，历史记录越多，持锁时间可能越长。
+提交、完成和取消共用一条数据库行锁。增加后端副本后，这些写操作仍需排队。事务持锁期间读取全部活跃任务，等待队列越长，读取和调度可能越耗时。
 
 ### 3. 提交接口允许产生重复任务
 

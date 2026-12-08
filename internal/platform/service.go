@@ -35,7 +35,7 @@ func (s *Service) Submit(ctx context.Context, name string, gpuCount int) (Task, 
 		return Task{}, fmt.Errorf("%w: gpuCount must be between 1 and %d", ErrInvalidGPUCount, s.maxGPU)
 	}
 
-	return s.store.mutate(ctx, func(tasks []Task) ([]Task, Task, error) {
+	return s.store.mutate(ctx, "", func(tasks []Task) ([]Task, Task, error) {
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		tasks = append(tasks, Task{
 			ID:        rand.Text(),
@@ -62,7 +62,7 @@ func (s *Service) finish(ctx context.Context, id string, target Status) (Task, e
 		return Task{}, ErrInvalidTaskID
 	}
 
-	return s.store.mutate(ctx, func(tasks []Task) ([]Task, Task, error) {
+	return s.store.mutate(ctx, id, func(tasks []Task) ([]Task, Task, error) {
 		index := slices.IndexFunc(tasks, func(task Task) bool { return task.ID == id })
 		if index == -1 {
 			return nil, Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)

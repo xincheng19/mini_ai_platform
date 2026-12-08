@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -22,13 +23,13 @@ func TestCompleteReleasesGPUAndSchedulesWaitingTask(t *testing.T) {
 	}
 	t.Logf("提交 %d 卡 → %s（%s），%d 卡 → %s（%s），%d 卡 → %s",
 		a.GPUCount, a.NodeID, a.Status, b.GPUCount, b.NodeID, b.Status, c.GPUCount, c.Status)
-	logNodeUsage(t, "三次提交后的节点用量", s.Snapshot().Nodes)
+	logNodeUsage(t, "三次提交后的节点用量", mustSnapshot(t, s).Nodes)
 
-	completed, err := s.Complete(a.ID)
+	completed, err := s.Complete(t.Context(), a.ID)
 	if err != nil || completed.Status != StatusCompleted || completed.NodeID != a.NodeID || completed.FinishedAt.IsZero() {
 		t.Fatalf("complete = %+v, %v", completed, err)
 	}
-	snapshot := s.Snapshot()
+	snapshot := mustSnapshot(t, s)
 	started := snapshot.Tasks[2]
 	if started.ID != c.ID || started.Status != StatusRunning || started.NodeID != a.NodeID || started.StartedAt.IsZero() {
 		t.Fatalf("waiting task did not take released capacity: %+v", started)
@@ -40,21 +41,21 @@ func TestCompleteReleasesGPUAndSchedulesWaitingTask(t *testing.T) {
 		completed.GPUCount, completed.Status, started.GPUCount, c.Status, started.Status, started.NodeID)
 	logNodeUsage(t, "释放资源并补位后", snapshot.Nodes)
 
-	replayed, err := s.Complete(a.ID)
+	replayed, err := s.Complete(t.Context(), a.ID)
 	if err != nil || replayed != completed {
 		t.Fatalf("completion replay = %+v, %v, want %+v", replayed, err, completed)
 	}
-	if _, err := s.Cancel(a.ID); !errors.Is(err, ErrInvalidTaskState) {
+	if _, err := s.Cancel(t.Context(), a.ID); !errors.Is(err, ErrInvalidTaskState) {
 		t.Fatalf("cancel completed task = %v, want ErrInvalidTaskState", err)
 	}
-	if after := s.Snapshot(); !reflect.DeepEqual(after, snapshot) {
+	if after := mustSnapshot(t, s); !reflect.DeepEqual(after, snapshot) {
 		t.Fatalf("replay or conflict changed the snapshot: %+v", after)
 	}
 	t.Logf("重复完成 → %s，尝试取消已完成任务 → 状态冲突，节点用量不变", replayed.Status)
 
 	snapshot.Tasks[2].Status = StatusCanceled
 	snapshot.Nodes[0].UsedGPU = 0
-	if after := s.Snapshot(); after.Tasks[2] != started || after.Nodes[0].UsedGPU != 1 {
+	if after := mustSnapshot(t, s); after.Tasks[2] != started || after.Nodes[0].UsedGPU != 1 {
 		t.Fatalf("mutating returned snapshot changed service state: %+v", after)
 	}
 }
@@ -66,37 +67,37 @@ func TestCancelQueuedAndRunningTasks(t *testing.T) {
 	queued := submitTask(t, s, "queued", 1)
 	replacement := submitTask(t, s, "replacement", 1)
 
-	if _, err := s.Complete(queued.ID); !errors.Is(err, ErrInvalidTaskState) {
+	if _, err := s.Complete(t.Context(), queued.ID); !errors.Is(err, ErrInvalidTaskState) {
 		t.Fatalf("complete queued task = %v, want ErrInvalidTaskState", err)
 	}
-	canceledQueued, err := s.Cancel(queued.ID)
+	canceledQueued, err := s.Cancel(t.Context(), queued.ID)
 	if err != nil || canceledQueued.Status != StatusCanceled || canceledQueued.NodeID != "" || !canceledQueued.StartedAt.IsZero() || canceledQueued.FinishedAt.IsZero() {
 		t.Fatalf("cancel queued task = %+v, %v", canceledQueued, err)
 	}
-	current := s.Snapshot()
+	current := mustSnapshot(t, s)
 	if current.Nodes[0].UsedGPU != 4 || current.Nodes[1].UsedGPU != 2 || current.Tasks[3].Status != StatusQueued {
 		t.Fatalf("canceling a waiting task changed GPU usage or started another task: %+v", current)
 	}
 	t.Logf("排队任务 %s → %s，其余等待任务仍为 %s", queued.Status, canceledQueued.Status, current.Tasks[3].Status)
 	logNodeUsage(t, "取消排队任务后", current.Nodes)
-	canceledRunning, err := s.Cancel(running.ID)
+	canceledRunning, err := s.Cancel(t.Context(), running.ID)
 	if err != nil || canceledRunning.Status != StatusCanceled || canceledRunning.NodeID != running.NodeID || canceledRunning.FinishedAt.IsZero() {
 		t.Fatalf("cancel running task = %+v, %v", canceledRunning, err)
 	}
-	before := s.Snapshot()
+	before := mustSnapshot(t, s)
 	if started := before.Tasks[3]; started.ID != replacement.ID || started.Status != StatusRunning || started.NodeID != running.NodeID || before.Nodes[0].UsedGPU != 1 {
 		t.Fatalf("running cancellation did not schedule the remaining task: %+v", before)
 	}
 	for _, canceled := range []Task{canceledQueued, canceledRunning} {
-		replayed, err := s.Cancel(canceled.ID)
+		replayed, err := s.Cancel(t.Context(), canceled.ID)
 		if err != nil || replayed != canceled {
 			t.Fatalf("cancel replay = %+v, %v, want %+v", replayed, err, canceled)
 		}
-		if _, err := s.Complete(canceled.ID); !errors.Is(err, ErrInvalidTaskState) {
+		if _, err := s.Complete(t.Context(), canceled.ID); !errors.Is(err, ErrInvalidTaskState) {
 			t.Fatalf("complete canceled task = %v, want ErrInvalidTaskState", err)
 		}
 	}
-	if after := s.Snapshot(); !reflect.DeepEqual(after, before) {
+	if after := mustSnapshot(t, s); !reflect.DeepEqual(after, before) {
 		t.Fatalf("replay or conflict changed the snapshot: %+v", after)
 	}
 	t.Logf("运行任务 %s → %s，剩余等待任务 → %s（%s），重复取消后快照一致",
@@ -106,7 +107,7 @@ func TestCancelQueuedAndRunningTasks(t *testing.T) {
 
 func TestRejectsInvalidSubmissionsAndUnknownTasks(t *testing.T) {
 	s := NewService()
-	before := s.Snapshot()
+	before := mustSnapshot(t, s)
 	for _, test := range []struct {
 		name string
 		gpus int
@@ -117,7 +118,7 @@ func TestRejectsInvalidSubmissionsAndUnknownTasks(t *testing.T) {
 		{"negative GPU count", -1, ErrInvalidGPUCount},
 		{"larger than any node", 5, ErrInvalidGPUCount},
 	} {
-		_, err := s.Submit(test.name, test.gpus)
+		_, err := s.Submit(t.Context(), test.name, test.gpus)
 		if !errors.Is(err, test.want) {
 			t.Errorf("Submit(%q, %d) = %v, want %v", test.name, test.gpus, err, test.want)
 		}
@@ -125,20 +126,20 @@ func TestRejectsInvalidSubmissionsAndUnknownTasks(t *testing.T) {
 	}
 	for _, action := range []struct {
 		name string
-		run  func(string) (Task, error)
+		run  func(context.Context, string) (Task, error)
 	}{{"complete", s.Complete}, {"cancel", s.Cancel}} {
-		_, err := action.run(" \t")
+		_, err := action.run(t.Context(), " \t")
 		if !errors.Is(err, ErrInvalidTaskID) {
 			t.Errorf("%s blank ID = %v, want ErrInvalidTaskID", action.name, err)
 		}
 		t.Logf("%s 空 ID → %v", action.name, err)
-		_, err = action.run("missing-task")
+		_, err = action.run(t.Context(), "missing-task")
 		if !errors.Is(err, ErrTaskNotFound) {
 			t.Errorf("%s unknown task = %v, want ErrTaskNotFound", action.name, err)
 		}
 		t.Logf("%s 未知任务 → %v", action.name, err)
 	}
-	if after := s.Snapshot(); !reflect.DeepEqual(after, before) {
+	if after := mustSnapshot(t, s); !reflect.DeepEqual(after, before) {
 		t.Fatalf("rejected requests changed the snapshot: %+v", after)
 	}
 	if task := submitTask(t, s, "  valid name  ", 1); task.Name != "valid name" {
@@ -148,23 +149,26 @@ func TestRejectsInvalidSubmissionsAndUnknownTasks(t *testing.T) {
 
 func TestConcurrentSubmissionsAndTerminalOperations(t *testing.T) {
 	s := NewService()
-	const requested = 12
+	const requested = 50
 	start := make(chan struct{})
-	var submissions sync.WaitGroup
+	var ready, submissions sync.WaitGroup
+	ready.Add(requested)
 	for range requested {
 		submissions.Go(func() {
+			ready.Done()
 			<-start
-			if _, err := s.Submit("one GPU", 1); err != nil {
+			if _, err := s.Submit(t.Context(), "one GPU", 1); err != nil {
 				t.Errorf("concurrent submission failed: %v", err)
 			}
 		})
 	}
+	ready.Wait()
 	close(start)
 	for range requested {
-		checkSnapshotUsage(t, s.Snapshot())
+		checkSnapshotUsage(t, mustSnapshot(t, s))
 	}
 	submissions.Wait()
-	before := s.Snapshot()
+	before := mustSnapshot(t, s)
 	checkSnapshotUsage(t, before)
 	if len(before.Tasks) != requested || before.Nodes[0].UsedGPU != 4 || before.Nodes[1].UsedGPU != 2 {
 		t.Fatalf("concurrent submissions did not fill exactly six GPUs: %+v", before)
@@ -181,20 +185,20 @@ func TestConcurrentSubmissionsAndTerminalOperations(t *testing.T) {
 	id := before.Tasks[0].ID
 	finish := make(chan struct{})
 	results := make(chan error, 2)
-	for _, action := range []func(string) (Task, error){s.Complete, s.Cancel} {
+	for _, action := range []func(context.Context, string) (Task, error){s.Complete, s.Cancel} {
 		go func() {
 			<-finish
-			_, err := action(id)
+			_, err := action(t.Context(), id)
 			results <- err
 		}()
 	}
 	close(finish)
-	checkSnapshotUsage(t, s.Snapshot())
+	checkSnapshotUsage(t, mustSnapshot(t, s))
 	first, second := <-results, <-results
 	if !(first == nil && errors.Is(second, ErrInvalidTaskState) || second == nil && errors.Is(first, ErrInvalidTaskState)) {
 		t.Fatalf("terminal operation results = %v, %v, want one success and one conflict", first, second)
 	}
-	final := s.Snapshot()
+	final := mustSnapshot(t, s)
 	checkSnapshotUsage(t, final)
 	if final.Tasks[6].Status != StatusRunning || final.Tasks[6].NodeID != before.Tasks[0].NodeID || final.Tasks[7].Status != StatusQueued {
 		t.Fatalf("exactly the oldest waiting task should take the single released GPU: %+v", final)
@@ -216,11 +220,20 @@ func logNodeUsage(t *testing.T, step string, nodes []Node) {
 
 func submitTask(t *testing.T, service *Service, name string, gpuCount int) Task {
 	t.Helper()
-	task, err := service.Submit(name, gpuCount)
+	task, err := service.Submit(t.Context(), name, gpuCount)
 	if err != nil {
 		t.Fatalf("Submit(%q, %d) failed: %v", name, gpuCount, err)
 	}
 	return task
+}
+
+func mustSnapshot(t *testing.T, service *Service) Snapshot {
+	t.Helper()
+	snapshot, err := service.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
 }
 
 func checkSnapshotUsage(t *testing.T, snapshot Snapshot) {

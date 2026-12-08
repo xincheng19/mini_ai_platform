@@ -21,7 +21,7 @@ func TestSchedulingRequiresOneNodeAndBreaksTiesByID(t *testing.T) {
 	service := NewService()
 	nodeBTask := submitTask(t, service, "fill node-b", 2)
 	submitTask(t, service, "partially fill node-a", 2)
-	if _, err := service.Complete(nodeBTask.ID); err != nil {
+	if _, err := service.Complete(t.Context(), nodeBTask.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -35,7 +35,7 @@ func TestSchedulingRequiresOneNodeAndBreaksTiesByID(t *testing.T) {
 	if large.Status != StatusQueued || large.NodeID != "" {
 		t.Fatalf("three-GPU task = %s on %q, want QUEUED without a node", large.Status, large.NodeID)
 	}
-	logNodeUsage(t, "没有单个节点能满足三卡需求", service.Snapshot().Nodes)
+	logNodeUsage(t, "没有单个节点能满足三卡需求", mustSnapshot(t, service).Nodes)
 	t.Logf("申请 %d 卡 → %s", large.GPUCount, large.Status)
 	small := submitTask(t, service, "one GPU", 1)
 	if small.Status != StatusRunning || small.NodeID != "node-b" {
@@ -55,23 +55,23 @@ func TestSchedulingReservesNodeForOldestWaitingTask(t *testing.T) {
 		t.Fatalf("unexpected initial placements: one = %+v, large = %+v, next = %+v", one, large, next)
 	}
 
-	if _, err := service.Complete(one.ID); err != nil {
+	if _, err := service.Complete(t.Context(), one.ID); err != nil {
 		t.Fatal(err)
 	}
 	replacement := submitTask(t, service, "next one GPU", 1)
 	if replacement.Status != StatusRunning || replacement.NodeID != "node-b" {
 		t.Fatalf("one-GPU replacement = %+v, want RUNNING on node-b", replacement)
 	}
-	before := service.Snapshot()
+	before := mustSnapshot(t, service)
 	if before.Nodes[0].FreeGPU != 1 || before.Tasks[3].Status != StatusQueued {
 		t.Fatalf("node-a should accumulate free GPUs while the four-GPU task waits: %+v", before)
 	}
 	logNodeUsage(t, "单卡任务结束，新单卡任务分配到 node-b，node-a 保留空出的 GPU", before.Nodes)
 
-	if _, err := service.Complete(running.ID); err != nil {
+	if _, err := service.Complete(t.Context(), running.ID); err != nil {
 		t.Fatal(err)
 	}
-	after := service.Snapshot()
+	after := mustSnapshot(t, service)
 	started := after.Tasks[3]
 	if started.ID != large.ID || started.Status != StatusRunning || started.NodeID != "node-a" || after.Tasks[4].Status != StatusQueued {
 		t.Fatalf("oldest task should take node-a before the later two-GPU task: %+v", after)
@@ -91,11 +91,11 @@ func TestCancelWaitingTaskReleasesNodeReservation(t *testing.T) {
 		t.Fatalf("node-b should be reserved for the two-GPU task: head = %+v, tail = %+v", head, tail)
 	}
 
-	canceled, err := service.Cancel(head.ID)
+	canceled, err := service.Cancel(t.Context(), head.ID)
 	if err != nil || canceled.Status != StatusCanceled || canceled.NodeID != "" {
 		t.Fatalf("cancel waiting task = %+v, %v", canceled, err)
 	}
-	after := service.Snapshot()
+	after := mustSnapshot(t, service)
 	started := after.Tasks[4]
 	if started.ID != tail.ID || started.Status != StatusRunning || started.NodeID != "node-b" {
 		t.Fatalf("following task should take the GPU freed from reservation: %+v", after)
@@ -113,10 +113,10 @@ func TestSchedulingSkipsBlockedTaskAndFillsNodeInOrder(t *testing.T) {
 	submitTask(t, service, "second one-GPU task", 1)
 	submitTask(t, service, "third one-GPU task", 1)
 
-	if _, err := service.Complete(nodeBTask.ID); err != nil {
+	if _, err := service.Complete(t.Context(), nodeBTask.ID); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := service.Snapshot()
+	snapshot := mustSnapshot(t, service)
 	logNodeUsage(t, "释放 node-b 并补位后的节点用量", snapshot.Nodes)
 	for i, want := range []Status{StatusQueued, StatusRunning, StatusRunning, StatusQueued} {
 		task := snapshot.Tasks[i+2]

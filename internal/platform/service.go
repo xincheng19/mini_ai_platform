@@ -1,32 +1,32 @@
 package platform
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
 type Service struct {
-	mu        sync.Mutex
-	tasks     []Task // Append order is the submission order.
-	taskIndex map[string]int
-	maxGPU    int
+	store  taskStore
+	maxGPU int
 }
 
 func NewService() *Service {
+	return newService(&memoryTaskStore{})
+}
+
+func newService(store taskStore) *Service {
 	maxGPU := 0
 	for _, node := range clusterNodes {
 		maxGPU = max(maxGPU, node.gpu)
 	}
-	return &Service{
-		taskIndex: make(map[string]int),
-		maxGPU:    maxGPU,
-	}
+	return &Service{store: store, maxGPU: maxGPU}
 }
 
-func (s *Service) Submit(name string, gpuCount int) (Task, error) {
+func (s *Service) Submit(ctx context.Context, name string, gpuCount int) (Task, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return Task{}, ErrInvalidTaskName
@@ -35,87 +35,59 @@ func (s *Service) Submit(name string, gpuCount int) (Task, error) {
 		return Task{}, fmt.Errorf("%w: gpuCount must be between 1 and %d", ErrInvalidGPUCount, s.maxGPU)
 	}
 
-	id := rand.Text()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := time.Now()
-	index := len(s.tasks)
-	s.taskIndex[id] = index
-	s.tasks = append(s.tasks, Task{
-		ID:        id,
-		Name:      name,
-		GPUCount:  gpuCount,
-		Status:    StatusQueued,
-		CreatedAt: now,
+	return s.store.mutate(ctx, func(tasks []Task) ([]Task, Task, error) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		tasks = append(tasks, Task{
+			ID:        rand.Text(),
+			Name:      name,
+			GPUCount:  gpuCount,
+			Status:    StatusQueued,
+			CreatedAt: now,
+		})
+		schedule(tasks, now)
+		return tasks, tasks[len(tasks)-1], nil
 	})
-	s.schedule(now)
-	return s.tasks[index], nil
 }
 
-func (s *Service) Complete(id string) (Task, error) {
-	return s.finish(id, StatusCompleted)
+func (s *Service) Complete(ctx context.Context, id string) (Task, error) {
+	return s.finish(ctx, id, StatusCompleted)
 }
 
-func (s *Service) Cancel(id string) (Task, error) {
-	return s.finish(id, StatusCanceled)
+func (s *Service) Cancel(ctx context.Context, id string) (Task, error) {
+	return s.finish(ctx, id, StatusCanceled)
 }
 
-func (s *Service) finish(id string, target Status) (Task, error) {
+func (s *Service) finish(ctx context.Context, id string, target Status) (Task, error) {
 	if strings.TrimSpace(id) == "" {
 		return Task{}, ErrInvalidTaskID
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	index, found := s.taskIndex[id]
-	if !found {
-		return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
-	}
-	task := &s.tasks[index]
-	if task.Status == target {
-		return *task, nil
-	}
-	canFinish := task.Status == StatusRunning || (task.Status == StatusQueued && target == StatusCanceled)
-	if !canFinish {
-		return Task{}, fmt.Errorf("%w: cannot change task %s from %s to %s", ErrInvalidTaskState, id, task.Status, target)
-	}
-
-	now := time.Now()
-	task.Status = target
-	task.FinishedAt = now
-	s.schedule(now)
-	return *task, nil
-}
-
-func (s *Service) Snapshot() Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	tasks := make([]Task, len(s.tasks))
-	copy(tasks, s.tasks)
-	return Snapshot{Tasks: tasks, Nodes: s.nodeUsage()}
-}
-
-// nodeUsage derives occupancy from task state. The caller holds s.mu.
-func (s *Service) nodeUsage() []Node {
-	used := make(map[string]int, len(clusterNodes))
-	for _, task := range s.tasks {
-		if task.Status == StatusRunning {
-			used[task.NodeID] += task.GPUCount
+	return s.store.mutate(ctx, func(tasks []Task) ([]Task, Task, error) {
+		index := slices.IndexFunc(tasks, func(task Task) bool { return task.ID == id })
+		if index == -1 {
+			return nil, Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
 		}
-	}
+		task := &tasks[index]
+		if task.Status == target {
+			return tasks, *task, nil
+		}
+		canFinish := task.Status == StatusRunning || (task.Status == StatusQueued && target == StatusCanceled)
+		if !canFinish {
+			return nil, Task{}, fmt.Errorf("%w: cannot change task %s from %s to %s", ErrInvalidTaskState, id, task.Status, target)
+		}
 
-	nodes := make([]Node, 0, len(clusterNodes))
-	for _, node := range clusterNodes {
-		usedGPU := used[node.id]
-		nodes = append(nodes, Node{
-			ID:       node.id,
-			TotalGPU: node.gpu,
-			UsedGPU:  usedGPU,
-			FreeGPU:  node.gpu - usedGPU,
-		})
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		task.Status = target
+		task.FinishedAt = now
+		schedule(tasks, now)
+		return tasks, *task, nil
+	})
+}
+
+func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
+	tasks, err := s.store.read(ctx)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	return nodes
+	return Snapshot{Tasks: tasks, Nodes: nodeUsage(tasks)}, nil
 }

@@ -7,6 +7,10 @@ import (
 	"slices"
 )
 
+const selectTasks = `
+	SELECT id, name, gpu_count, status, node_id, created_at, started_at, finished_at
+	FROM tasks`
+
 type mysqlTaskStore struct {
 	db *sql.DB
 }
@@ -16,10 +20,10 @@ func NewMySQLService(db *sql.DB) *Service {
 }
 
 func (s *mysqlTaskStore) read(ctx context.Context) ([]Task, error) {
-	return readTasks(ctx, s.db.QueryContext)
+	return readTasks(ctx, s.db.QueryContext, selectTasks+" ORDER BY queue_seq")
 }
 
-func (s *mysqlTaskStore) mutate(ctx context.Context, change taskChange) (Task, error) {
+func (s *mysqlTaskStore) mutate(ctx context.Context, targetID string, change taskChange) (Task, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return Task{}, fmt.Errorf("begin scheduling transaction: %w", err)
@@ -32,9 +36,17 @@ func (s *mysqlTaskStore) mutate(ctx context.Context, change taskChange) (Task, e
 		return Task{}, fmt.Errorf("lock scheduler: %w", err)
 	}
 
-	before, err := readTasks(ctx, tx.QueryContext)
+	before, err := readTasks(ctx, tx.QueryContext, selectTasks+" WHERE status IN ('QUEUED', 'RUNNING') ORDER BY queue_seq")
 	if err != nil {
 		return Task{}, err
+	}
+	if targetID != "" && !slices.ContainsFunc(before, func(task Task) bool { return task.ID == targetID }) {
+		target, err := readTasks(ctx, tx.QueryContext, selectTasks+" WHERE id = ?", targetID)
+		if err != nil {
+			return Task{}, err
+		}
+		// Include a terminal target in the original slice so replay can return it unchanged.
+		before = append(before, target...)
 	}
 	after, result, err := change(slices.Clone(before))
 	if err != nil {
@@ -73,11 +85,8 @@ func (s *mysqlTaskStore) mutate(ctx context.Context, change taskChange) (Task, e
 	return result, nil
 }
 
-func readTasks(ctx context.Context, query func(context.Context, string, ...any) (*sql.Rows, error)) ([]Task, error) {
-	rows, err := query(ctx, `
-		SELECT id, name, gpu_count, status, node_id, created_at, started_at, finished_at
-		FROM tasks
-		ORDER BY queue_seq`)
+func readTasks(ctx context.Context, query func(context.Context, string, ...any) (*sql.Rows, error), statement string, args ...any) ([]Task, error) {
+	rows, err := query(ctx, statement, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query tasks: %w", err)
 	}

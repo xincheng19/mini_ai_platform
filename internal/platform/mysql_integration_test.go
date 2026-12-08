@@ -110,6 +110,75 @@ func TestMySQLTransactionsAndRecovery(t *testing.T) {
 	logNodeUsage(t, "完成和取消均在提交后为等待任务补位", final.Nodes)
 }
 
+func TestMySQLSchedulingReadsActiveTasks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cfg := testdb.NewSchema(t, ctx, "../../db/init.sql")
+	store := &mysqlTaskStore{db: testdb.Open(t, cfg)}
+	service := newService(store)
+
+	a := submitTask(t, service, "running on node-a", 4)
+	finished := submitTask(t, service, "previously completed", 1)
+	completed, err := service.Complete(ctx, finished.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := submitTask(t, service, "waiting for four GPUs", 4)
+	b := submitTask(t, service, "running on node-b", 2)
+	abandoned := submitTask(t, service, "previously canceled", 2)
+	canceled, err := service.Cancel(ctx, abandoned.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := submitTask(t, service, "waiting for one GPU", 1)
+
+	active := []Task{a, head, b, tail}
+	const missingID = "missing-task"
+	for _, test := range []struct {
+		name     string
+		targetID string
+		want     []Task
+	}{
+		{"submit", "", active},
+		{"active target", head.ID, active},
+		{"completed target", completed.ID, append(slices.Clone(active), completed)},
+		{"canceled target", canceled.ID, append(slices.Clone(active), canceled)},
+		{"missing target", missingID, active},
+	} {
+		_, err := store.mutate(ctx, test.targetID, func(tasks []Task) ([]Task, Task, error) {
+			if !slices.Equal(tasks, test.want) {
+				t.Fatalf("%s loaded %+v, want %+v", test.name, tasks, test.want)
+			}
+			return tasks, Task{}, nil
+		})
+		if err != nil {
+			t.Fatalf("read mutation input for %s: %v", test.name, err)
+		}
+	}
+	t.Log("调度读取按入队顺序排列的活跃任务，操作历史任务时仅补读目标记录")
+
+	if replayed, err := service.Complete(ctx, completed.ID); err != nil || replayed != completed {
+		t.Fatalf("completed task replay = %+v, %v, want %+v", replayed, err, completed)
+	}
+	if replayed, err := service.Cancel(ctx, canceled.ID); err != nil || replayed != canceled {
+		t.Fatalf("canceled task replay = %+v, %v, want %+v", replayed, err, canceled)
+	}
+	if _, err := service.Cancel(ctx, completed.ID); !errors.Is(err, ErrInvalidTaskState) {
+		t.Fatalf("canceling completed task = %v, want %v", err, ErrInvalidTaskState)
+	}
+	if _, err := service.Complete(ctx, canceled.ID); !errors.Is(err, ErrInvalidTaskState) {
+		t.Fatalf("completing canceled task = %v, want %v", err, ErrInvalidTaskState)
+	}
+	if _, err := service.Cancel(ctx, missingID); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("canceling missing task = %v, want %v", err, ErrTaskNotFound)
+	}
+	snapshot := mustSnapshot(t, service)
+	if !slices.Equal(snapshot.Tasks, []Task{a, completed, head, b, canceled, tail}) {
+		t.Fatalf("overview did not retain all task records in submission order: %+v", snapshot.Tasks)
+	}
+	checkSnapshotUsage(t, snapshot)
+}
+
 func TestMySQLConcurrentSubmissions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -266,9 +335,9 @@ type timedMySQLStore struct {
 	elapsed time.Duration
 }
 
-func (s *timedMySQLStore) mutate(ctx context.Context, change taskChange) (Task, error) {
+func (s *timedMySQLStore) mutate(ctx context.Context, targetID string, change taskChange) (Task, error) {
 	start := time.Now()
-	task, err := s.mysqlTaskStore.mutate(ctx, change)
+	task, err := s.mysqlTaskStore.mutate(ctx, targetID, change)
 	s.elapsed = time.Since(start)
 	return task, err
 }

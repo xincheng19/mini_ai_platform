@@ -9,7 +9,8 @@ CREATE TABLE tasks (
     started_at DATETIME(6) NULL,
     finished_at DATETIME(6) NULL,
     PRIMARY KEY (queue_seq),
-    UNIQUE KEY tasks_id (id)
+    UNIQUE KEY tasks_id (id),
+    KEY tasks_status (status)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET = utf8mb4;
 
 CREATE TABLE scheduler_lock (

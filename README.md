@@ -99,6 +99,16 @@ MINI_AI_TEST_MYSQL_DSN='root:123456@tcp(127.0.0.1:3306)/' \
   go test -v -race -count=1 -run '^TestMySQLMultiReplicaScheduling$' .
 ```
 
+### 完整重启验收
+
+启动本机 Docker，使用 Docker Compose 2.24.4 或更高版本，在仓库根目录运行以下命令。测试使用独立的 Compose 项目、命名卷和随机本地端口。[Compose 配置覆盖](https://docs.docker.com/reference/compose-file/merge/#replace-value)
+
+```sh
+MINI_AI_TEST_COMPOSE=1 go test -v -race -count=1 -run '^TestComposeReplicaRestartRecovery$' .
+```
+
+测试通过两个后端依次提交 4、2、1、4 卡任务，停止两个后端后保留数据卷重建 MySQL。重新启动两个后端，核对任务 ID、状态、时间戳、节点绑定、队列顺序和 GPU 用量。随后由第二个后端完成原运行中的 4 卡任务，确认原 1 卡等待任务补位、后提交的 4 卡任务继续排队，再从第一个后端重放完成请求并核对状态与资源用量。
+
 ### 浏览器验收
 
 浏览器验收时，依次提交 4 卡、2 卡和 1 卡任务。前两项分别在 `node-a` 和 `node-b` 运行，第三项等待。完成第一项，确认第三项自动转为运行，`node-a` 已分配 1 张 GPU。

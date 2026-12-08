@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"slices"
 	"testing"
 
@@ -10,6 +11,9 @@ import (
 )
 
 func TestMySQLMultiReplicaScheduling(t *testing.T) {
+	if os.Getenv("MINI_AI_TEST_MYSQL_DSN") == "" {
+		t.Skip("set MINI_AI_TEST_MYSQL_DSN to run the MySQL multi-replica test")
+	}
 	binary := buildReplicaBinary(t)
 
 	t.Run("two_four_gpu_submissions", func(t *testing.T) {

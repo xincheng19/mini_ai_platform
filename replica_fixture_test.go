@@ -22,9 +22,6 @@ import (
 
 func buildReplicaBinary(t *testing.T) string {
 	t.Helper()
-	if os.Getenv("MINI_AI_TEST_MYSQL_DSN") == "" {
-		t.Skip("set MINI_AI_TEST_MYSQL_DSN to run the MySQL multi-replica test")
-	}
 	binary := filepath.Join(t.TempDir(), "mini-ai-platform")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -41,6 +38,11 @@ func startReplicaPair(t *testing.T, binary string) [2]string {
 	defer cancel()
 
 	dsn := testdb.NewSchema(t, ctx, "db/init.sql").FormatDSN()
+	return startSharedReplicas(t, ctx, binary, dsn)
+}
+
+func startSharedReplicas(t *testing.T, ctx context.Context, binary, dsn string) [2]string {
+	t.Helper()
 	return [2]string{startReplica(t, ctx, binary, dsn), startReplica(t, ctx, binary, dsn)}
 }
 

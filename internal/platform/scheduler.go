@@ -2,12 +2,12 @@ package platform
 
 import "time"
 
-// schedule attempts queued tasks in submission order while the caller holds s.mu.
-func (s *Service) schedule(now time.Time) {
-	nodes := s.nodeUsage()
+// schedule attempts queued tasks in submission order within a store mutation.
+func schedule(tasks []Task, now time.Time) {
+	nodes := nodeUsage(tasks)
 	reserved := -1
-	for i := range s.tasks {
-		task := &s.tasks[i]
+	for i := range tasks {
+		task := &tasks[i]
 		if task.Status != StatusQueued {
 			continue
 		}
@@ -39,4 +39,25 @@ func (s *Service) schedule(now time.Time) {
 		task.StartedAt = now
 		nodes[best].FreeGPU -= task.GPUCount
 	}
+}
+
+func nodeUsage(tasks []Task) []Node {
+	used := make(map[string]int, len(clusterNodes))
+	for _, task := range tasks {
+		if task.Status == StatusRunning {
+			used[task.NodeID] += task.GPUCount
+		}
+	}
+
+	nodes := make([]Node, 0, len(clusterNodes))
+	for _, node := range clusterNodes {
+		usedGPU := used[node.id]
+		nodes = append(nodes, Node{
+			ID:       node.id,
+			TotalGPU: node.gpu,
+			UsedGPU:  usedGPU,
+			FreeGPU:  node.gpu - usedGPU,
+		})
+	}
+	return nodes
 }

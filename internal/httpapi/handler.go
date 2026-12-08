@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,22 +15,27 @@ var errInvalidRequest = errors.New("invalid request body")
 
 // Register installs the platform API routes on mux.
 func Register(mux *http.ServeMux, service *platform.Service) {
-	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, toOverviewResponse(service.Snapshot()))
+		snapshot, err := service.Snapshot(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, toOverviewResponse(snapshot))
 	})
-	mux.HandleFunc("POST /api/tasks/submit", taskHandler(http.StatusCreated, func(input submitRequest) (platform.Task, error) {
-		return service.Submit(input.Name, input.GPUCount)
+	mux.HandleFunc("POST /api/tasks/submit", taskHandler(http.StatusCreated, func(ctx context.Context, input submitRequest) (platform.Task, error) {
+		return service.Submit(ctx, input.Name, input.GPUCount)
 	}))
-	mux.HandleFunc("POST /api/tasks/complete", taskHandler(http.StatusOK, func(input taskRequest) (platform.Task, error) {
-		return service.Complete(input.ID)
+	mux.HandleFunc("POST /api/tasks/complete", taskHandler(http.StatusOK, func(ctx context.Context, input taskRequest) (platform.Task, error) {
+		return service.Complete(ctx, input.ID)
 	}))
-	mux.HandleFunc("POST /api/tasks/cancel", taskHandler(http.StatusOK, func(input taskRequest) (platform.Task, error) {
-		return service.Cancel(input.ID)
+	mux.HandleFunc("POST /api/tasks/cancel", taskHandler(http.StatusOK, func(ctx context.Context, input taskRequest) (platform.Task, error) {
+		return service.Cancel(ctx, input.ID)
 	}))
 }
 
-func taskHandler[T any](status int, action func(T) (platform.Task, error)) http.HandlerFunc {
+func taskHandler[T any](status int, action func(context.Context, T) (platform.Task, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		input, err := decodeRequest[T](r.Body)
 		if err != nil {
@@ -37,7 +43,7 @@ func taskHandler[T any](status int, action func(T) (platform.Task, error)) http.
 			return
 		}
 
-		task, err := action(input)
+		task, err := action(r.Context(), input)
 		if err != nil {
 			writeError(w, err)
 			return

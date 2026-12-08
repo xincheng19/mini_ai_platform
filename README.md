@@ -1,47 +1,32 @@
 # Mini AI Computing Platform
 
-Mini AI Computing Platform 是一个用于演示任务排队、GPU 分配和资源释放的轻量平台。模拟集群包含 4 卡的 `node-a` 和 2 卡的 `node-b`，每个任务的 GPU 需求由同一节点满足。
+Mini AI Computing Platform 是一个简化的 GPU 任务管理平台。
 
-用户可以在 Web 页面提交任务、查看 GPU 用量，并手动完成或取消任务。节点卡片列出运行中的任务。页面每 5 秒刷新一次，也支持手动刷新。
+用户可以在 Web 页面提交任务、查看 GPU 节点资源用量，并手动完成或取消任务。
 
-## 本地运行
+调度策略结合 FIFO 和 BestEffort，按照任务提交顺序为可放置的任务选择分配后剩余 GPU 最少的节点。
 
-### 初始化 MySQL
-
-安装 Docker 和 Docker Compose 后，在仓库根目录创建本地配置并首次启动 MySQL 8.4。
-
-```sh
-cp .env.example .env
-docker compose up -d --wait mysql
-docker compose ps mysql
-```
-
-MySQL 监听 `127.0.0.1:3306`，数据库和应用用户名均为 `mini_ai_platform`，连接密码为 `.env` 中的 `MYSQL_PASSWORD`。
-
-空数据卷首次启动时，[初始化 SQL](db/init.sql) 创建任务表和调度锁表，并插入 `id = 1` 的集群锁记录。任务表用 `queue_seq` 记录入队顺序，任务 ID 保持唯一。可输入应用用户的密码检查初始化结果。
-
-```sh
-docker compose exec mysql mysql --user=mini_ai_platform --password \
-  --database=mini_ai_platform --execute='SHOW TABLES; SELECT id FROM scheduler_lock;'
-```
-
-`mysql-data` 命名卷保存数据库文件。执行 `docker compose down` 停止服务后，使用 `docker compose up -d --wait mysql` 启动时会继续使用原数据卷。
-
-### 启动 Go 服务
-
-安装 Go 1.25 或更高版本。将下面的 `PASSWORD` 替换为 `.env` 中的 `MYSQL_PASSWORD`，再从仓库根目录启动。
-
-```sh
-export MINI_AI_MYSQL_DSN='mini_ai_platform:123456@tcp(127.0.0.1:3306)/mini_ai_platform'
-go run .
-```
-
-打开 [GPU 任务管理平台](http://127.0.0.1:8080/)。如果默认端口被占用，可执行 `go run . -addr 127.0.0.1:8081`，然后访问 [备用端口](http://127.0.0.1:8081/)。
+为避免小任务持续到达导致大任务饿死，队首任务暂时放不下时，调度器从总容量足够的节点中选择总容量最小的一个进行预留，后续任务仍可在其他节点补位。
 
 ## 架构与技术选型
 
-Go 服务通过标准库 `net/http` 提供页面和 API，使用 `embed` 打包 HTML、CSS 和 JavaScript，并通过 `database/sql` 和 MySQL 驱动持久化任务。页面通过概览接口读取同一时点的任务和节点用量。
+### 1. Go 标准库和原生 Web
 
+- **技术栈**：Go 后端服务通过标准库 `net/http` 提供 Web 页面和 API，使用 `embed` 打包 HTML、CSS 和 JavaScript 进应用。
+- **选型原因**：项目只有一套操作页面，原生 Web 足以支撑表单、任务列表和 GPU 用量展示，请求解析、错误映射和界面状态由项目代码自己维护。
+当前接口少，代码容易定位，将来如果页面和交互明显增多，可选组件化框架实现明显的复用收益。
+
+### 2. MySQL
+
+- **技术栈**：database/sql 加 MySQL 驱动，同时提供持久化、事务和跨副本共用的行锁。
+- **选型原因**：MySQL 保存任务状态和队列顺序。多个后端副本在同一事务里先锁定集群协调行，再检查 GPU 余量、调度并提交，避免 GPU 超分和同一任务被重复调度。这个项目只有两张表和几条关键 SQL，显式写出「先锁哪一行、何时读任务、何时提交」成本不高且便于核查并发正确性。
+
+### 3. Docker
+
+- **技术栈**：Docker Compose
+- **选型原因**：适合本地开发、面试演示和集成测试。用 compose.yaml 统一 MySQL 镜像、端口、初始化脚本和健康检查，用命名卷保留数据，让不同开发环境能按同样的步骤启动。
+
+### 项目架构
 | 模块 | 职责 |
 | --- | --- |
 | [`main.go`](main.go) 与 [`web/`](web) | 启动服务并提供任务提交、操作和节点概览页面。 |
@@ -51,7 +36,6 @@ Go 服务通过标准库 `net/http` 提供页面和 API，使用 `embed` 打包 
 | [`mysql.go`](internal/platform/mysql.go) | 按入队序号读取任务，在一次事务中提交任务变更和补位结果。 |
 | [`scheduler.go`](internal/platform/scheduler.go) | 按提交顺序调度，为受阻的队首任务预留一个节点，并用 Best Fit 放置可运行任务。 |
 
-调度为可放置的任务选择分配后剩余 GPU 最少的节点。队首任务暂时放不下时，调度器从总容量足够的节点中选择总容量最小的一个进行预留，后续任务仍可在其他节点补位。队首任务一旦获得足够 GPU 就会启动，也可以使用先释放出足够资源的其他节点。启动或取消队首任务后，调度器按新的队首重新判断是否需要预留。选节点时如遇并列，按节点定义顺序选择。
 
 提交、完成和取消都在 MySQL 事务中先锁定 `scheduler_lock` 的集群记录，再读取任务、调度和保存变更。概览从一次任务查询汇总 `RUNNING` 任务的 GPU 用量。服务重启后继续使用已保存的任务状态和入队顺序。
 
@@ -66,9 +50,46 @@ Go 服务通过标准库 `net/http` 提供页面和 API，使用 `embed` 打包 
 
 重放已成功的完成或取消请求会返回已有的终态记录。非法输入、任务不存在和状态冲突分别返回 `400`、`404` 和 `409`，错误体包含 `error.code` 和 `error.message`。
 
+
+## 本地运行方法
+
+### 初始化 MySQL
+
+安装 Docker 和 Docker Compose 后，在仓库根目录创建本地配置并首次启动 MySQL 8.4
+
+```sh
+cp .env.example .env
+# 默认配置密码 123456，端口号 3306
+docker compose up -d --wait mysql
+docker compose ps mysql
+```
+
+MySQL 默认通过 `127.0.0.1:3306` 访问，数据库和应用用户名均为 `mini_ai_platform`，连接密码默认为 123456。首次启动需要拉取 MySQL 镜像。
+
+空数据卷首次启动时，[初始化 SQL](db/init.sql) 创建任务表和调度锁表，并插入 `id = 1` 的集群锁记录。任务表用 `queue_seq` 记录入队顺序，任务 ID 保持唯一。可输入应用用户的密码检查初始化结果。
+
+```sh
+docker compose exec mysql mysql --user=mini_ai_platform --password \
+  --database=mini_ai_platform --execute='SHOW TABLES; SELECT id FROM scheduler_lock;'
+```
+
+`mysql-data` 命名卷保存数据库文件。执行 `docker compose down` 停止服务后，使用 `docker compose up -d --wait mysql` 启动时会继续使用原数据卷。
+
+### 启动 Go 服务
+
+安装 Go 1.25 或更高版本，再从仓库根目录启动。下面的 DSN 使用 `.env.example` 的示例值。修改了 `MYSQL_PASSWORD` 或 `MYSQL_PORT` 时，需同步调整 DSN。
+
+```sh
+export MINI_AI_MYSQL_DSN='mini_ai_platform:123456@tcp(127.0.0.1:3306)/mini_ai_platform'
+go run .
+```
+
+打开 [GPU 任务管理平台](http://127.0.0.1:8080/)。如果默认端口被占用，可执行 `go run . -addr 127.0.0.1:8081`，然后访问 [备用端口](http://127.0.0.1:8081/)。
+
+
 ## 测试方法
 
-在仓库根目录运行调度与 HTTP 接口测试。
+在仓库根目录运行调度与 HTTP 接口测试。使用 `-race` 需启用 CGO，非 macOS 平台还需安装 C 编译器。
 
 ```sh
 go test -v ./...
@@ -79,7 +100,7 @@ go test -v -race ./...
 
 ### MySQL 集成测试
 
-提供具备建库、删库和创建触发器权限的测试连接。测试使用独立的临时数据库，验证重连恢复、事务回滚和 50 个单卡任务并发提交。并发用例输出每次请求的返回顺序、数据库入队顺序、任务状态和事务耗时。事务耗时包含获取连接、等待行锁和提交，日志同时给出整批耗时、事务耗时中位数和 P95。预期 6 个运行、44 个排队。
+设置 `MINI_AI_TEST_MYSQL_DSN` 启用数据库集成测试。以下两个测试命令使用 `.env.example` 的管理员密码和端口，修改了 `MYSQL_ROOT_PASSWORD` 或 `MYSQL_PORT` 时，需同步调整测试 DSN。测试使用独立的临时数据库，验证重连恢复、事务回滚和 50 个单卡任务并发提交。并发用例输出每次请求的返回顺序、数据库入队顺序、任务状态和事务耗时。事务耗时包含获取连接、等待行锁和提交，日志同时给出整批耗时、事务耗时中位数和 P95。预期 6 个运行、44 个排队。
 
 并发用例随后从当前运行的任务中随机选择一个并手动完成。测试逐次核对补位和 GPU 用量，记录完成位次和事务耗时，最终确认 50 个任务均为 `COMPLETED`，两个节点的 GPU 全部释放。
 
@@ -88,11 +109,11 @@ MINI_AI_TEST_MYSQL_DSN='root:123456@tcp(127.0.0.1:3306)/' \
   go test -v -race -count=1 -run '^TestMySQL(TransactionsAndRecovery|ConcurrentSubmissions)$' ./internal/platform
 ```
 
-### 双副本调度验收
+### 多副本调度测试
 
 手动演示时，在两个终端设置相同的 `MINI_AI_MYSQL_DSN`，分别运行 `go run . -addr 127.0.0.1:8080` 和 `go run . -addr 127.0.0.1:8081`。两个后端通过同一个 MySQL 数据库处理任务。
 
-自动化测试为每个场景创建独立的测试数据库，并启动两个监听随机本地端口的后端进程。测试分别验证两个 4 卡任务争用同一个节点、50 个单卡任务并发时恰有 6 个运行，以及两个副本同时完成和取消同一个任务时只有一项操作成功。两个副本在操作结束后应返回相同的概览。运行前将 `PASSWORD` 替换为测试数据库管理员的密码。
+自动化测试为每个场景创建独立的测试数据库，并启动两个监听随机本地端口的后端进程。测试分别验证两个 4 卡任务争用同一个节点、50 个单卡任务并发时恰有 6 个运行，以及两个副本同时完成和取消同一个任务时只有一项操作成功。两个副本在操作结束后应返回相同的概览。
 
 ```sh
 MINI_AI_TEST_MYSQL_DSN='root:123456@tcp(127.0.0.1:3306)/' \
@@ -101,7 +122,7 @@ MINI_AI_TEST_MYSQL_DSN='root:123456@tcp(127.0.0.1:3306)/' \
 
 ### 完整重启验收
 
-启动本机 Docker，使用 Docker Compose 2.24.4 或更高版本，在仓库根目录运行以下命令。测试使用独立的 Compose 项目、命名卷和随机本地端口。[Compose 配置覆盖](https://docs.docker.com/reference/compose-file/merge/#replace-value)
+启动本机 Docker，使用 Docker Compose 2.24.4 或更高版本，在仓库根目录运行以下命令。测试使用独立的 Compose 项目、命名卷和随机本地端口。
 
 ```sh
 MINI_AI_TEST_COMPOSE=1 go test -v -race -count=1 -run '^TestComposeReplicaRestartRecovery$' .
@@ -109,15 +130,22 @@ MINI_AI_TEST_COMPOSE=1 go test -v -race -count=1 -run '^TestComposeReplicaRestar
 
 测试通过两个后端依次提交 4、2、1、4 卡任务，停止两个后端后保留数据卷重建 MySQL。重新启动两个后端，核对任务 ID、状态、时间戳、节点绑定、队列顺序和 GPU 用量。随后由第二个后端完成原运行中的 4 卡任务，确认原 1 卡等待任务补位、后提交的 4 卡任务继续排队，再从第一个后端重放完成请求并核对状态与资源用量。
 
-### 浏览器验收
-
-浏览器验收时，依次提交 4 卡、2 卡和 1 卡任务。前两项分别在 `node-a` 和 `node-b` 运行，第三项等待。完成第一项，确认第三项自动转为运行，`node-a` 已分配 1 张 GPU。
-
-## 当前限制
-
-- 本地版本以固定节点和手动完成操作模拟 GPU 执行，使用 Go 工具链完成本地启动和验证。
-- 预留期间，预留节点的部分 GPU 可能暂时闲置。队首任务仍需等待足够 GPU 释放。
-
 ## Kubernetes 接入设计
 
 [Kubernetes 设计说明](docs/k8s设计说明.md)描述如何将平台任务映射为 Job、声明和分配 GPU、排查 `Pending`、同步任务状态，并在正文中提供 YAML 示例。
+
+## 已知限制
+
+### 1. 调度策略预留牺牲部分即时利用率
+
+队首大任务受阻时，预留节点上已经空出的 GPU 会留给它，可能暂时闲置。大任务何时启动，仍取决于已有任务何时释放足够资源。
+
+### 2. 同一集群的调度写入串行
+
+提交、完成和取消共用一条数据库行锁。增加后端副本后，这些写操作仍需排队。当前事务持锁期间会读取全部任务，历史记录越多，持锁时间可能越长。
+
+### 3. 提交接口允许产生重复任务
+
+同一个提交请求因超时而被重发时，每次受理都会生成新任务 ID。完成和取消的同类重放会返回原终态，因此这两类操作可以安全重试。
+
+后续可通过同一任务设置幂等键来保证幂等性。

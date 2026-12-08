@@ -143,6 +143,10 @@ MINI_AI_TEST_COMPOSE=1 go test -v -race -count=1 -run '^TestComposeReplicaRestar
 
 [Kubernetes 设计说明](docs/k8s设计说明.md)描述如何将平台任务映射为 Job、声明和分配 GPU、排查 `Pending`、同步任务状态，并在正文中提供 YAML 示例。
 
+## AI 使用说明
+
+AI 协助的工作、方案调整和核心功能验证见 [AI 使用说明](<docs/AI 使用说明.md>)。
+
 ## 已知限制
 
 ### 1. 调度策略预留牺牲部分即时利用率

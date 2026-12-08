@@ -2,27 +2,25 @@ package platform
 
 import (
 	"context"
-	"crypto/rand"
-	"database/sql"
 	"errors"
 	"fmt"
 	mathrand "math/rand/v2"
-	"os"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"mini_ai_platform/internal/testdb"
 )
 
 func TestMySQLTransactionsAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cfg := initMySQLTestSchema(t, ctx)
-	db := openMySQLTestDB(t, cfg)
+	cfg := testdb.NewSchema(t, ctx, "../../db/init.sql")
+	db := testdb.Open(t, cfg)
 	service := NewMySQLService(db)
 	submit := func(name string, gpuCount int) Task {
 		t.Helper()
@@ -59,7 +57,7 @@ func TestMySQLTransactionsAndRecovery(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close MySQL before restart: %v", err)
 	}
-	db = openMySQLTestDB(t, cfg)
+	db = testdb.Open(t, cfg)
 	service = NewMySQLService(db)
 	if after := snapshot(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("reopening changed MySQL snapshot: before=%+v, after=%+v", before, after)
@@ -115,8 +113,8 @@ func TestMySQLTransactionsAndRecovery(t *testing.T) {
 func TestMySQLConcurrentSubmissions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cfg := initMySQLTestSchema(t, ctx)
-	store := &mysqlTaskStore{db: openMySQLTestDB(t, cfg)}
+	cfg := testdb.NewSchema(t, ctx, "../../db/init.sql")
+	store := &mysqlTaskStore{db: testdb.Open(t, cfg)}
 	service := newService(store)
 
 	const submitted = 50
@@ -273,60 +271,4 @@ func (s *timedMySQLStore) mutate(ctx context.Context, change taskChange) (Task, 
 	task, err := s.mysqlTaskStore.mutate(ctx, change)
 	s.elapsed = time.Since(start)
 	return task, err
-}
-
-func initMySQLTestSchema(t *testing.T, ctx context.Context) *mysql.Config {
-	t.Helper()
-	dsn := os.Getenv("MINI_AI_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("set MINI_AI_TEST_MYSQL_DSN to run the MySQL integration test")
-	}
-	cfg, err := mysql.ParseDSN(dsn)
-	if err != nil {
-		t.Fatalf("parse MySQL test DSN: %v", err)
-	}
-	cfg.DBName = ""
-	cfg.ParseTime = true
-	cfg.Loc = time.UTC
-
-	admin := openMySQLTestDB(t, cfg)
-	schema := "mini_ai_platform_test_" + strings.ToLower(rand.Text())
-	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+schema); err != nil {
-		t.Fatalf("create isolated MySQL test schema: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := admin.ExecContext(ctx, "DROP DATABASE "+schema); err != nil {
-			t.Errorf("drop isolated MySQL test schema: %v", err)
-		}
-	})
-
-	initSQL, err := os.ReadFile("../../db/init.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.DBName = schema
-	cfg.MultiStatements = true
-	setup := openMySQLTestDB(t, cfg)
-	if _, err := setup.ExecContext(ctx, string(initSQL)); err != nil {
-		t.Fatalf("initialize MySQL test schema: %v", err)
-	}
-	cfg.MultiStatements = false
-	return cfg
-}
-
-func openMySQLTestDB(t *testing.T, cfg *mysql.Config) *sql.DB {
-	t.Helper()
-	connector, err := mysql.NewConnector(cfg)
-	if err != nil {
-		t.Fatalf("configure MySQL test connection: %v", err)
-	}
-	db := sql.OpenDB(connector)
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close MySQL test connection: %v", err)
-		}
-	})
-	return db
 }

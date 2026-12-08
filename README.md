@@ -88,6 +88,17 @@ MINI_AI_TEST_MYSQL_DSN='root:123456@tcp(127.0.0.1:3306)/' \
   go test -v -race -count=1 -run '^TestMySQL(TransactionsAndRecovery|ConcurrentSubmissions)$' ./internal/platform
 ```
 
+### 双副本调度验收
+
+手动演示时，在两个终端设置相同的 `MINI_AI_MYSQL_DSN`，分别运行 `go run . -addr 127.0.0.1:8080` 和 `go run . -addr 127.0.0.1:8081`。两个后端通过同一个 MySQL 数据库处理任务。
+
+自动化测试为每个场景创建独立的测试数据库，并启动两个监听随机本地端口的后端进程。测试分别验证两个 4 卡任务争用同一个节点、50 个单卡任务并发时恰有 6 个运行，以及两个副本同时完成和取消同一个任务时只有一项操作成功。两个副本在操作结束后应返回相同的概览。运行前将 `PASSWORD` 替换为测试数据库管理员的密码。
+
+```sh
+MINI_AI_TEST_MYSQL_DSN='root:123456@tcp(127.0.0.1:3306)/' \
+  go test -v -race -count=1 -run '^TestMySQLMultiReplicaScheduling$' .
+```
+
 ### 浏览器验收
 
 浏览器验收时，依次提交 4 卡、2 卡和 1 卡任务。前两项分别在 `node-a` 和 `node-b` 运行，第三项等待。完成第一项，确认第三项自动转为运行，`node-a` 已分配 1 张 GPU。
